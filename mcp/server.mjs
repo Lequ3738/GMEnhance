@@ -30,7 +30,7 @@
 // 两项，位置 0=运行、1=调试运行。顶层菜单栏项是普通 STRING 项，文本可读。
 //
 // 两种用法：
-//   node server.mjs status|sync|run|debug|stop|save [--instance 序号|标题] [--timeout 毫秒] [--prefile 相对路径=内容]
+//   node server.mjs status|sync|run|debug|stop|save [--instance 序号|标题] [--timeout 毫秒] [--prefile 相对路径=内容|--no-prefile]
 //   node server.mjs                                      MCP stdio 模式（默认）
 //
 // MCP 模式下 stdout 是协议通道，任何诊断输出只允许走 stderr。
@@ -355,7 +355,7 @@ export function readDialogs(instance, className) {
     .filter(Boolean);
   const wins = findIdeWindows();
   if (!wins.length) {
-    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' };
+    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' };
   }
   const r = resolveInstance(wins, instance);
   if (r.error) {
@@ -406,7 +406,7 @@ export function resolveInstance(list, sel) {
   if (sel == null || sel === '') {
     return {
       error: 'multiple',
-      reason: `检测到 ${list.length} 个 IDE 实例，请用 instance 参数指定（序号或工程标题子串）`,
+      reason: `检测到 ${list.length} 个 IDE 实例，目标不唯一；instance 可用序号或工程标题子串指定`,
     };
   }
   if (typeof sel === 'number' || /^\d+$/.test(String(sel))) {
@@ -418,7 +418,7 @@ export function resolveInstance(list, sel) {
   const hits = list.filter((x) => x.title.toLowerCase().includes(s));
   if (hits.length === 1) return { target: hits[0] };
   if (hits.length === 0) return { error: 'notfound', reason: `没有标题包含"${sel}"的 IDE 实例` };
-  return { error: 'multiple', reason: `"${sel}"匹配到 ${hits.length} 个 IDE 实例，请改用更长的标题子串或序号` };
+  return { error: 'multiple', reason: `"${sel}"匹配到 ${hits.length} 个 IDE 实例，更长的标题子串或序号可以消歧` };
 }
 
 const briefInstance = (x, i) => ({ index: i + 1, pid: x.pid, title: x.title });
@@ -439,10 +439,10 @@ const SYNC_STATUS = {
 const SYNC_STATUS_ZH = {
   1: '已从磁盘重载',
   2: '磁盘与快照一致，无需重载',
-  3: '顺延——当前不能重载，可稍后重试',
-  4: '需人工处理——已拒绝执行，未弹窗',
+  3: '顺延：当前不能重载，稍后重试可能成功',
+  4: '需人工处理：已拒绝执行，未弹窗',
   5: '没有受监视的 .gm80 工程',
-  6: '合并流失败，工程未重载——磁盘改动可能未生效，勿盲目重试',
+  6: '合并流失败，工程未重载：磁盘改动可能未生效，重试不会自愈',
 };
 const SYNC_DETAIL = {
   '3:1': 'GMSave 合并流程正在运行',
@@ -453,9 +453,9 @@ const SYNC_DETAIL = {
   // GM8 Delphi MM 池锁卡死（GMSave mm_audit）：重载会卡进 GM 自己的 CAS 自旋，
   // 永久未响应——GMSave 主动拒绝。恢复：重启 IDE；或外部解锁后重试
   // （池表锁字节的排障工具已从本仓库移除，现场记录见 %TEMP%\GMSave_MMBroken.txt）
-  '4:3': 'IDE 内存管理器卡死（内部堆锁未释放）——重载会永久未响应，已拒绝；请重启 IDE',
+  '4:3': 'IDE 内存管理器卡死（内部堆锁未释放），重载会永久未响应，已拒绝；重启 IDE 才能恢复',
   '6:1': '合并基线缺失：GMSave 已就地重建基线并跳过本轮，本次外部改动未应用——' +
-    '把改动重做（或再改一笔）后再 sync 即可正常合并',
+    '把改动重做一笔后再同步即可正常合并',
 };
 
 /** 该 IDE 进程的 GMSave.Watcher 隐藏窗口（无则未部署/未载入 GMSave） */
@@ -736,6 +736,62 @@ export function writeGameFile(projPath, format, relPath, content) {
   return target;
 }
 
+// 自动应答文件的落点与内容：游戏在 debugMode 下会弹「Select save data」原生模态框，
+// 没人应答就吊住整个 MCP 桥。内容 0 = 不读档、落标题（1/2/3 才是直选该档）。
+export const AUTO_PREFILE = { file: 'Debug/MCP/autoslot.txt', content: '0' };
+
+// 清掉上一轮运行留下的 fatal 标记，免得本次运行读到旧结论。
+// 返回删除失败项；调用方只当警告，不阻断运行。
+export function clearRunMarkers(workDir) {
+  const failed = [];
+  for (const name of ['fatal.json', 'fatal.reported.json']) {
+    const target = path.join(workDir, 'Debug', 'MCP', name);
+    if (!fs.existsSync(target)) continue;
+    try {
+      fs.unlinkSync(target);
+    } catch (e) {
+      failed.push({ file: target, error: String(e?.message ?? e) });
+    }
+  }
+  return failed;
+}
+
+// 决定本次运行前要落哪个文件。prefile 三态：
+// - 对象：照给定路径与内容写，写不成就返回错误、本次不运行；
+// - false：一个字节都不写，留给故意观察原生弹窗的场合；
+// - 省略：游戏工作目录下存在 Debug/MCP 目录时写自动应答文件（只看目录，
+//   与工程名无关），此时属于便利行为，写不进去就放弃，不挡运行。
+// 返回 { file, auto } 或 { error }；auto 为真表示文件是自动补的。
+export function resolvePrefile(proj, prefile, warn) {
+  const workDir = proj.path && (proj.format === 'gm80' || proj.format === 'native')
+    ? gameWorkingDir(proj.path, proj.format)
+    : null;
+  let spec = prefile;
+  let auto = false;
+  if (spec === undefined) {
+    if (!workDir || !fs.existsSync(path.join(workDir, 'Debug', 'MCP'))) return { file: null, auto: false };
+    spec = AUTO_PREFILE;
+    auto = true;
+  }
+  if (spec === false) return { file: null, auto: false };
+  const rel = String(spec.file ?? '').trim().replace(/\\/g, '/');
+  if (!rel || path.isAbsolute(rel) || rel.split('/').includes('..')) {
+    return { error: 'prefile.file 必须是游戏工作目录下的相对路径（不允许绝对路径与 .. 逃逸），未运行' };
+  }
+  if (!workDir) {
+    return { error: 'prefile：确定不了 IDE 当前工程路径（没打开工程？），无法定位游戏工作目录，未运行' };
+  }
+  try {
+    return { file: writeGameFile(proj.path, proj.format, rel, String(spec.content ?? '')), auto };
+  } catch (e) {
+    if (auto) {
+      warn.push(`自动应答文件写入失败（${e?.message ?? e}）：游戏可能弹选档框，把 MCP 桥吊住`);
+      return { file: null, auto: false };
+    }
+    return { error: `prefile 写入失败：${e?.message ?? e}，未运行` };
+  }
+}
+
 // ---------- 核心：停止游戏 ----------
 
 /** 目标进程的可见顶层窗口（GM8 游戏主窗口类与 IDE 不同，按 pid + 可见性筛选即可） */
@@ -752,7 +808,7 @@ async function stopOneGame(g, graceMs) {
   const h = OpenProcess(
     PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, g.pid);
   if (!h) {
-    return { ...out, method: 'failed', reason: 'OpenProcess 失败（进程可能刚好已退出，或权限不足）' };
+    return { ...out, method: 'failed', reason: 'OpenProcess 失败：进程可能已退出，或权限不足' };
   }
   try {
     // WM_CLOSE 优雅退出（等同点窗口 X）。游戏刚启动时主窗口可能尚未创建/
@@ -800,7 +856,7 @@ export async function stopGames({ pid = null, instance, graceMs = 3000 } = {}) {
         ok: false,
         code: 7,
         kind: 'stop',
-        reason: `pid ${pid} 不是正在运行的 GM8 游戏进程（用 status 查看当前游戏列表）`,
+        reason: `pid ${pid} 不是正在运行的 GM8 游戏进程；status 列出当前游戏进程`,
       };
     }
     const stopped = [];
@@ -809,7 +865,7 @@ export async function stopGames({ pid = null, instance, graceMs = 3000 } = {}) {
   }
   const wins = findIdeWindows();
   if (!wins.length) {
-    return { ok: false, code: 1, kind: 'stop', reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' };
+    return { ok: false, code: 1, kind: 'stop', reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' };
   }
   const r = resolveInstance(wins, instance);
   if (r.error) {
@@ -822,7 +878,7 @@ export async function stopGames({ pid = null, instance, graceMs = 3000 } = {}) {
       ok: true,
       code: 0,
       kind: 'stop',
-      headline: 'OK：目标 IDE 当前没有正在运行的游戏',
+      headline: '目标 IDE 当前没有正在运行的游戏',
       stopped: [],
       instance: briefInstance(ide, wins.indexOf(ide)),
     };
@@ -851,7 +907,7 @@ function finishStop(stopped, ide, ideIndex) {
     ...res,
     ok: true,
     code: 0,
-    headline: `OK：已停止 ${stopped.length} 个游戏进程（${stopped.map((s) => s.method).join(', ')}）`,
+    headline: `已停止 ${stopped.length} 个游戏进程（${stopped.map((s) => s.method).join(', ')}）`,
   };
 }
 
@@ -1222,20 +1278,20 @@ export async function openProject({ path: projPath, timeoutMs = 30000 } = {}) {
     if (fresh) break;
   }
   if (!fresh) {
-    return { ok: false, code: 6, reason: `${timeoutMs}ms 内没等到新的 IDE 主窗口（IDE 启动很慢或被安全软件拦截？）`, exe, requested: arg.file };
+    return { ok: false, code: 6, reason: `${timeoutMs}ms 内没等到新的 IDE 主窗口，常见原因是启动慢或被安全软件拦截`, exe, requested: arg.file };
   }
   const want = path.resolve(arg.file).toLowerCase();
   while (Date.now() < deadline) {
     await sleep(300);
     if (!IsWindow(fresh.hwnd)) {
-      return { ok: false, code: 6, reason: '新 IDE 主窗口中途消失（启动过程崩溃？）', pid: fresh.pid, requested: arg.file };
+      return { ok: false, code: 6, reason: '新 IDE 主窗口在载入工程期间消失，进程可能已崩溃', pid: fresh.pid, requested: arg.file };
     }
     const p = getProjectPath(fresh.pid);
     if (p.path) {
       return {
         ok: true,
         code: 0,
-        headline: `OK：新 IDE (pid ${fresh.pid}) 已启动，工程载入完成`,
+        headline: `新 IDE (pid ${fresh.pid}) 已启动，工程载入完成`,
         pid: fresh.pid,
         title: windowTitle(fresh.hwnd),
         project: projectInfo(fresh.pid),
@@ -1293,7 +1349,7 @@ function readIdeDirty(pid) {
 export async function closeIde({ instance, timeoutMs = 10000, stopGames: stopGamesFirst = false, discardUnsaved = false } = {}) {
   const wins = findIdeWindows();
   if (!wins.length) {
-    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' };
+    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' };
   }
   const r = resolveInstance(wins, instance);
   if (r.error) {
@@ -1312,8 +1368,8 @@ export async function closeIde({ instance, timeoutMs = 10000, stopGames: stopGam
       code: 5,
       closed: false,
       unsaved_changes: true,
-      reason: 'IDE 有未保存修改，关闭会弹出 GM 自己的保存确认框——MCP 通道不弹模态窗，已拒绝',
-      hint: '先在 IDE 保存（或用 save_project），或传 discard_unsaved:true 强制结束进程（未保存内容会丢失）',
+      reason: 'IDE 有未保存修改：关闭会弹出 GM 的保存确认框，而 MCP 通道不弹模态窗，因此拒绝',
+      hint: '该实例有未保存修改；discard_unsaved:true 会强制结束进程并丢弃这些修改',
       ...(gamesNote ? { note: gamesNote } : {}),
       instance: briefInstance(ide, idx),
     };
@@ -1355,7 +1411,7 @@ export async function closeIde({ instance, timeoutMs = 10000, stopGames: stopGam
     return {
       ok: true,
       code: 0,
-      headline: 'OK：IDE 实例已强制结束（未保存内容已丢弃）',
+      headline: 'IDE 实例已强制结束，未保存内容已丢弃',
       closed: true,
       forced: true,
       unsaved_changes: true,
@@ -1376,7 +1432,7 @@ export async function closeIde({ instance, timeoutMs = 10000, stopGames: stopGam
       return {
         ok: true,
         code: 0,
-        headline: 'OK：IDE 实例已退出',
+        headline: 'IDE 实例已退出',
         closed: true,
         unsaved_changes: dirty,
         ...(gamesNote ? { note: gamesNote } : {}),
@@ -1385,8 +1441,8 @@ export async function closeIde({ instance, timeoutMs = 10000, stopGames: stopGam
     }
   }
   const hint = dirty === false
-    ? '未检测到未保存修改，但 IDE 没有退出——可能弹了其他对话框，需人工查看'
-    : 'IDE 没有退出，大概率弹了其他对话框等人工处理';
+    ? '未检测到未保存修改，IDE 却没有退出，可能弹了其他对话框'
+    : 'IDE 没有退出，大概率弹了其他对话框';
   return {
     ok: false,
     code: 6,
@@ -1418,7 +1474,7 @@ export function status() {
 export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
   const wins = findIdeWindows();
   if (!wins.length) {
-    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' };
+    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' };
   }
   const r = resolveInstance(wins, instance);
   if (r.error) {
@@ -1458,8 +1514,7 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
       code: 5,
       reason: '同步被拒绝：IDE 里有需要人工处理的修改' +
         (sync.detail_text ? `（${sync.detail_text}）` : '') +
-        '。为避免跑旧代码，本次未触发运行；请让用户在 IDE 里处理（保存/关闭编辑器/' +
-        '解决冲突）后重试',
+        '。为避免跑旧代码，本次未触发运行；该状态需要人工在 IDE 里处理（保存、关闭编辑器或解决冲突）',
       sync,
       instance: briefInstance(ide, wins.indexOf(ide)),
     };
@@ -1468,7 +1523,7 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
       ok: false,
       code: 6,
       reason: '同步顺延：' + (sync.detail_text ?? 'IDE 当前状态不允许重载') +
-        '。可稍后重试；反复出现则需人工查看 IDE 窗口',
+        '；稍后重试可能成功，反复出现表示 IDE 窗口有需要人工处理的状态',
       sync,
       instance: briefInstance(ide, wins.indexOf(ide)),
     };
@@ -1480,8 +1535,8 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
       code: 9,
       reason: '同步失败：合并流已运行但工程未重载' +
         (sync.detail_text ? `（${sync.detail_text}）` : '（原因见 GMSave 日志 %TEMP%\\GMSave.log）') +
-        '。为避免跑旧代码，本次未触发运行；这不是顺延，勿盲目重试——' +
-        '先按 detail 排查（基线缺失则重做外部改动再试），修复后再 run',
+        '。为避免跑旧代码，本次未触发运行；这不是顺延，重试不会自愈，' +
+        'detail 写明原因（基线缺失时需重做外部改动再运行）',
       sync,
       instance: briefInstance(ide, wins.indexOf(ide)),
     };
@@ -1493,7 +1548,7 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
     return {
       ok: false,
       code: 6,
-      reason: '同步请求超时：' + sync.reason + '。未触发运行；可重试或加大 timeout_ms',
+      reason: '同步请求超时：' + sync.reason + '。未触发运行；重试或加大 timeout_ms 可能成功',
       sync,
       instance: briefInstance(ide, wins.indexOf(ide)),
     };
@@ -1520,26 +1575,23 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
     return { ok: false, code: 2, reason: `菜单项(位置 ${item.index}, id ${item.id})当前置灰，多半没打开工程`, item };
   }
 
-  // prefile 必须在确认要触发运行之后才落盘：提前写而运行没跑起来，会留下
-  // 陈旧文件影响下一次（包括人工触发的）启动。PostMessage 失败路径回收该文件；
-  // 触发成功后留在原地——读不读、何时删是调用方与游戏的约定，即便编译超时后
-  // 游戏才排队启动也能吃到。
-  let prefileFile = null;
-  if (prefile !== undefined) {
-    const rel = String(prefile.file ?? '').trim().replace(/\\/g, '/');
-    if (!rel || path.isAbsolute(rel) || rel.split('/').includes('..')) {
-      return { ok: false, code: 8, reason: 'prefile.file 必须是游戏工作目录下的相对路径（不允许绝对路径与 .. 逃逸），未运行' };
-    }
-    const proj = projectInfo(ide.pid);
-    if (proj.format !== 'gm80' && proj.format !== 'native') {
-      return { ok: false, code: 8, reason: 'prefile：确定不了 IDE 当前工程路径（没打开工程？），无法定位游戏工作目录，未运行' };
-    }
-    try {
-      prefileFile = writeGameFile(proj.path, proj.format, rel, String(prefile.content ?? ''));
-    } catch (e) {
-      return { ok: false, code: 8, reason: `prefile 写入失败：${e?.message ?? e}，未运行` };
+  // 落盘与清理都放在确认要跑之后：提前写而运行没跑起来，会留下陈旧文件影响
+  // 下一次（含人工触发的）启动。PostMessage 失败路径回收 prefile；触发成功后
+  // 留在原地——读不读、何时删是调用方与游戏的约定，即便编译超时后游戏才排队
+  // 启动也能吃到。
+  const proj = projectInfo(ide.pid);
+  const workDir = proj.path && (proj.format === 'gm80' || proj.format === 'native')
+    ? gameWorkingDir(proj.path, proj.format)
+    : null;
+  if (workDir) {
+    for (const f of clearRunMarkers(workDir)) {
+      warn.push(`旧 fatal 标记清理失败（${f.file}）：${f.error}；不影响本次运行`);
     }
   }
+  const pf = resolvePrefile(proj, prefile, warn);
+  if (pf.error) return { ok: false, code: 8, reason: pf.error };
+  const prefileFile = pf.file;
+  const prefileAuto = pf.auto;
 
   // 触发前记录该 IDE 自己的游戏进程，之后新出现的才算本次启动；
   // ppid 归因保证另一个 IDE（或其游戏）的变化不会被误判。
@@ -1565,6 +1617,7 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
         mode: kind,
         item_id: item.id,
         prefile: prefileFile ? { file: prefileFile } : undefined,
+        prefile_auto: prefileAuto ? true : undefined,
         sync: sync ? { status: sync.status, status_name: sync.status_name } : null,
         warnings: warn.length ? warn : undefined,
         instance: briefInstance(ide, wins.indexOf(ide)),
@@ -1579,8 +1632,8 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
     code: 3,
     reason: `已触发运行菜单项（id ${item.id}），但 ${timeoutMs}ms 内没等到新游戏进程；` +
       '大概率 IDE 弹了编译错误对话框等人工确认（汉化版为 GBK 弹窗），或工程编译超过超时',
-    hint: '先到 IDE 处理弹窗再重试；大工程可加大 timeout_ms；' +
-      '若游戏在超时后启动，属于排队语义（IDE 的运行处理器要等上一个游戏退出）',
+    hint: 'IDE 里可能有弹窗等待人工处理；大工程需要更大的 timeout_ms；' +
+      '游戏在超时后启动属于排队语义（IDE 的运行处理器要等上一个游戏退出）',
     instance: briefInstance(ide, wins.indexOf(ide)),
   };
 }
@@ -1649,7 +1702,7 @@ function titleDirtyFlag(title) {
 export async function saveProject(instance, timeoutMs = 60000) {
   const wins = findIdeWindows();
   if (!wins.length) {
-    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' };
+    return { ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' };
   }
   const r = resolveInstance(wins, instance);
   if (r.error) {
@@ -1676,8 +1729,8 @@ export async function saveProject(instance, timeoutMs = 60000) {
     return {
       ok: false, code: 5,
       reason: 'IDE 有模态对话框处于打开状态（可能是保存冲突提示或错误框），' +
-        '再投保存命令会把保存流程重入并叠出新提示框',
-      hint: '先人工处理该对话框（确定/取消/是/否），再重试保存',
+        '此时投保存命令会把保存流程重入并叠出新提示框',
+      hint: '对话框处理掉之前保存不会完成',
       synced, pre_sync: preSync,
       instance: briefInstance(ide, idx),
     };
@@ -1702,8 +1755,8 @@ export async function saveProject(instance, timeoutMs = 60000) {
     ok: false,
     code: 5,
     suppressed: UI_KIND[ui.uiKind] || String(ui.uiKind),
-    reason: 'IDE 在保存流程中抑制了一个模态提示（说明遇到了需要人工决策的状态），已按静默模式拒绝',
-    hint: '先 sync_project 合并外部改动，或人工处理后再重试',
+    reason: 'IDE 在保存流程中抑制了一个模态提示（遇到了需要人工决策的状态），已按静默模式拒绝',
+    hint: '外部改动先经 sync_project 合并，或该状态人工处理掉，保存才能完成',
     pre_sync: preSync,
     dirty_before: dirty0,
     item_id: id,
@@ -1732,7 +1785,7 @@ export async function saveProject(instance, timeoutMs = 60000) {
     if (ui) return suppressedResult(ui);
     return {
       ok: true, code: 0, dirty_before: false, saved_flag: false,
-      headline: 'OK：已触发完整保存流程（标题本来就没有未保存标记）',
+      headline: '已触发完整保存流程，标题本来就没有未保存标记',
       item_id: id, elapsed_ms: Date.now() - t0,
       synced, pre_sync: preSync,
       note: '标题无未保存标记（可能本来就没有修改）；已触发完整保存流程',
@@ -1751,7 +1804,7 @@ export async function saveProject(instance, timeoutMs = 60000) {
     if (!titleDirtyFlag(windowTitle(ide.hwnd))) {
       return {
         ok: true, code: 0, dirty_before: true, saved_flag: true,
-        headline: 'OK：工程已保存（标题未保存标记消失）',
+        headline: '工程已保存，标题的未保存标记消失',
         item_id: id, elapsed_ms: Date.now() - t0,
         synced, pre_sync: preSync,
         instance: briefInstance(ide, idx),
@@ -1761,7 +1814,7 @@ export async function saveProject(instance, timeoutMs = 60000) {
   return {
     ok: false, code: 3,
     reason: `已触发保存（id 0x${id.toString(16)}），但 ${timeoutMs}ms 内标题未保存标记未消失；` +
-      '大概率 IDE 弹了保存冲突三选框/错误框等人工确认，或保存超过超时（大工程全量可加大 timeout_ms）',
+      '大概率 IDE 弹了保存冲突三选框或错误框等待人工确认，或保存超过超时（大工程需要更大的 timeout_ms）',
     dirty_before: true, item_id: id,
     synced, pre_sync: preSync,
     instance: briefInstance(ide, idx),
@@ -1789,6 +1842,8 @@ function parseArgs(args) {
       const spec = args[++i];
       const eq = spec.indexOf('=');
       if (eq > 0) out.prefile = { file: spec.slice(0, eq), content: spec.slice(eq + 1) };
+    } else if (args[i] === '--no-prefile') {
+      out.prefile = false;
     } else if (args[i] === '--out' && args[i + 1]) {
       out.out = args[++i];
     } else if (args[i] === '--overwrite') {
@@ -1942,8 +1997,10 @@ async function cliMain(argv) {
     await mcpSelftest();
     return 0;
   }
-  console.error('用法: node server.mjs status|project|sync|run|debug|stop|save|open <工程路径>|close|action <编号|名称>|actions-md|gmspr-unpack <文件.gmspr>|gmspr-pack <精灵文件夹> [--instance 序号|标题] [--timeout 毫秒] [--pid 进程号] [--grace 毫秒] [--prefile 相对路径=内容] [--out 路径] [--overwrite] [--discard-unsaved] | mcp-selftest\n' +
+  console.error('用法: node server.mjs status|project|sync|run|debug|stop|save|open <工程路径>|close|action <编号|名称>|actions-md|gmspr-unpack <文件.gmspr>|gmspr-pack <精灵文件夹> [--instance 序号|标题] [--timeout 毫秒] [--pid 进程号] [--grace 毫秒] [--prefile 相对路径=内容] [--no-prefile] [--out 路径] [--overwrite] [--discard-unsaved] | mcp-selftest\n' +
     '  run/debug 的 --prefile: 启动前把内容写入游戏工作目录下的该相对路径文件（通用机制，语义归调用方）\n' +
+    '  run/debug 省略 --prefile: 游戏工作目录下有 Debug/MCP 目录时自动写 Debug/MCP/autoslot.txt（内容 0）应答选档弹窗\n' +
+    '  run/debug 的 --no-prefile: 一个字节都不写，留给故意观察原生弹窗的场合\n' +
     '  gmspr-unpack/gmspr-pack 的 --out/--overwrite: 输出路径与覆盖已存在目标（默认输出到源旁边同名处）\n' +
     '  close 的 --discard-unsaved: IDE 有未保存修改时不再拒绝，直接结束进程（未保存内容丢失）\n' +
     '  sync 退出码: 0 已同步/无需同步; 5 需人工处理; 6 顺延/超时; 7 通道不可用; 8 合并流失败（非顺延，勿盲目重试）\n' +
@@ -1960,7 +2017,7 @@ async function cliMain(argv) {
 function toolResult(r) {
   const lines = [
     r.headline ??
-      (r.ok ? `OK：${r.mode} 已触发，游戏进程 PID ${r.pid}` : `失败（退出码 ${r.code}）：${r.reason}`),
+      (r.ok ? `${r.mode} 已触发，游戏进程 PID ${r.pid}` : `失败（退出码 ${r.code}）：${r.reason}`),
   ];
   if (r.hint) lines.push(r.hint);
   if (r.suppressed) lines.push(`被抑制的提示：${r.suppressed}`);
@@ -1986,34 +2043,38 @@ async function mcpMain() {
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
   const { z } = await import('zod');
 
-  const server = new McpServer({ name: 'gm8', version: '0.10.0' });
+  const server = new McpServer({ name: 'gm8', version: '0.10.0' }, {
+    instructions:
+      '多实例并存时用 instance 指定目标（1 基序号或窗口标题子串），只开一个时可省略。' +
+      '典型顺序：status → 改盘 → run_game/run_debug（内置前置同步）→ read_dialog 查编译错误 → stop_game/close_ide 收尾。',
+  });
   const commonSchema = {
     instance: z
       .union([z.number().int().min(1), z.string().min(1)])
       .optional()
-      .describe('目标 IDE 实例：status 列表里的 1 基序号，或窗口标题（工程名）的子串。' +
-        '只开了一个 IDE 时可省略；多个 IDE 时必须指定'),
+      .describe('目标 IDE 实例：status 列表里的 1 基序号，或窗口标题（工程名）子串。只开一个时可省略，多个并存时需要指定'),
     timeout_ms: z
       .number()
       .int()
       .min(5000)
       .max(300000)
       .optional()
-      .describe('等待上限，毫秒；默认 30000。中型工程编译约需 14 秒，更大工程可调大'),
+      .describe('等待上限，毫秒，默认 30000；中型工程编译约需 14 秒'),
   };
 
   // 仅 run_game/run_debug 使用：启动前落盘一个文件，语义由调用方与游戏约定
   const runSchema = {
     ...commonSchema,
     prefile: z
-      .object({
-        file: z.string().min(1).describe('相对游戏工作目录的路径，/ 或 \\ 均可，禁绝对路径与 ..'),
-        content: z.string().describe('写入的全文；GM8 按 ANSI(GBK) 读文本文件，内容请用 ASCII'),
-      })
+      .union([
+        z.literal(false),
+        z.object({
+          file: z.string().min(1).describe('相对游戏工作目录的路径，/ 或 \\ 均可，禁绝对路径与 ..'),
+          content: z.string().describe('写入的全文；GM8 按 ANSI(GBK) 读文本文件，内容用 ASCII'),
+        }),
+      ])
       .optional()
-      .describe('启动前把 content 写入游戏工作目录下 file 的文件：确认触发后才落盘，' +
-        '触发失败（PostMessage 失败）回收，成功则留在原地（读不读、何时删由调用方与游戏约定）。' +
-        '通用机制，服务器不解释内容'),
+      .describe('启动前把 content 写入游戏工作目录下的 file：触发成功才留盘，失败则回收。省略时若有 Debug/MCP 目录会自动写 autoslot.txt 应答选档弹窗；传 false 不写'),
   };
 
   server.registerTool(
@@ -2021,10 +2082,8 @@ async function mcpMain() {
     {
       title: 'GM8 IDE 状态',
       description:
-        '探测全部 GameMaker 8.0 IDE 实例，支持多开。返回每个实例的序号/pid/标题（含工程名）、' +
-        '"运行"菜单叶子项的命令 ID 与置灰状态、正在运行的 GM8 游戏进程及其归属 IDE 的 pid。' +
-        'gmsave_sync 取值：no-watcher / no-channel / ready / ready+quiet（后者表示 GMSave 支持静默租约）。' +
-        '只读，无副作用；run_game/run_debug 之前可先调用确认实例与参数。',
+        `探测全部 GM8 IDE 实例，返回序号、pid、标题、运行菜单项状态，以及各实例启动的游戏进程。
+gmsave_sync：no-watcher / no-channel / ready / ready+quiet，后者表示支持静默模式。`,
     },
     async () => {
       const r = status();
@@ -2039,19 +2098,15 @@ async function mcpMain() {
     {
       title: '同步 GM8 工程（外部改动重载）',
       description:
-        '让某个 IDE 实例里的 GMSave 插件立即检查磁盘上的 .gm80 工程改动并重载进 IDE 内存，' +
-        '跳过 GMSave 默认的"IDE 回到前台才处理"门控，专为 AI 后台改文件的闭环设计。' +
-        'AI 改完工程文件后、run_game/run_debug 之前调用；run_* 已内置前置同步，' +
-        '仅需单独确认同步结果时才调这个。无人值守安全：检测到会弹窗的状态' +
-        '（IDE 有未应用修改、模态窗等）就拒绝并回报，不弹任何需要人回答的窗口。' +
-        'status_gmsave 通道不可用说明 GMSave.dll 未部署或版本旧——此时重载不会发生，' +
-        '运行将使用 IDE 内存中的旧工程。',
+        `让 GMSave 立即把磁盘上的 .gm80 改动重载进 IDE 内存，跳过"回到前台才处理"的默认门控。
+run_game / run_debug 已内置前置同步，本工具用于单独确认。
+遇到需要弹窗的状态时拒绝并回报，不弹任何模态窗。`,
       inputSchema: commonSchema,
     },
     async ({ instance, timeout_ms }) => {
       const wins = findIdeWindows();
       if (!wins.length) {
-        return toolResult({ ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' });
+        return toolResult({ ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' });
       }
       const r = resolveInstance(wins, instance);
       if (r.error) {
@@ -2081,12 +2136,12 @@ async function mcpMain() {
       const lines = [
         `工程同步${ok ? '完成' : '未完成'}：${SYNC_STATUS_ZH[s.status] ?? name}${text}`,
         ...(s.status === 4
-          ? ['这是无人值守拒绝：需要在 IDE 里人工处理（保存/关闭编辑器/解决冲突）后重试']
+          ? ['这是无人值守拒绝：IDE 里有需要人工处理的状态（保存、关闭编辑器或解决冲突）']
           : []),
-        ...(s.status === 3 ? ['可稍后重试；反复出现则需人工查看 IDE 窗口'] : []),
+        ...(s.status === 3 ? ['稍后重试可能成功；反复出现表示 IDE 窗口有需要人工处理的状态'] : []),
         ...(s.status === 6
-          ? ['合并流运行了但工程未重载：磁盘改动可能未生效。这不是顺延，勿盲目重试；' +
-             '先按 detail 排查（基线缺失则重做外部改动再 sync），修复后再试']
+          ? ['合并流已运行但工程未重载，磁盘改动可能未生效；这不是顺延，重试不会自愈。' +
+             'detail 写明原因，基线缺失时需要重做外部改动再同步']
           : []),
         `目标 IDE：#${idx + 1} (pid ${ide.pid}) ${ide.title}`,
       ];
@@ -2105,11 +2160,8 @@ async function mcpMain() {
     {
       title: '打开 GM8 工程（新 IDE 实例）',
       description:
-        '启动一个新的 GameMaker 8.0 IDE 进程并打开指定工程（等同双击关联文件）。' +
-        'path 支持 .gmk/.gm6/.gmd 文件、.gm80 元数据文件或 .gm80 工程文件夹' +
-        '（自动定位其中的同名元数据）。返回新实例 pid/标题/工程信息，' +
-        '以 GM80_ProjectPath 出现确认载入完成。多个 IDE 在跑时新实例追加到实例列表末尾；' +
-        'detached 启动，MCP 进程退出不影响已打开的 IDE。',
+        `新开一个 GM8 IDE 进程并打开工程，等同双击关联文件。path 支持 .gmk/.gm6/.gmd、.gm80 元数据或工程文件夹。
+返回 pid 与工程信息，GM80_ProjectPath 出现表示载入完成；进程 detached，MCP 退出不影响它。`,
       inputSchema: {
         path: z
           .string()
@@ -2132,13 +2184,9 @@ async function mcpMain() {
     {
       title: '关闭 GM8 IDE 实例',
       description:
-        '请求某个 IDE 实例退出（WM_CLOSE，等同点窗口的 X）。MCP 通道不弹模态窗：关闭前读 GM ' +
-        '脏标志预检，有未保存修改时直接拒绝（退出码 5，closed:false，unsaved_changes:true），' +
-        '不投 WM_CLOSE（否则 GM 会弹自己的保存确认框）。确要放弃未保存内容时传 discard_unsaved:true，' +
-        '直接结束该 IDE 进程（未保存内容丢失）。无未保存修改时投 WM_CLOSE 并等待退出，' +
-        '超时未退出（退出码 6）说明弹了其他对话框，需人工处理。' +
-        'IDE 关闭不会停止它启动的游戏进程，可用 stop_games 参数先停游戏，或之后用 stop_game。' +
-        '多个 IDE 在跑时必须传 instance。',
+        `请求 IDE 退出，等同点 X（WM_CLOSE）。
+有未保存修改时直接拒绝（退出码 5），不投 WM_CLOSE，避免 GM 弹保存确认框；discard_unsaved:true 强制结束。
+超时未退出（退出码 6）表示弹出了其他对话框。IDE 关闭不停止它启动的游戏。`,
       inputSchema: {
         instance: commonSchema.instance,
         timeout_ms: z
@@ -2147,15 +2195,15 @@ async function mcpMain() {
           .min(2000)
           .max(120000)
           .optional()
-          .describe('等待 IDE 退出的超时，毫秒；默认 10000'),
+          .describe('等待 IDE 退出的超时，毫秒，默认 10000'),
         stop_games: z
           .boolean()
           .optional()
-          .describe('关闭前先停止该 IDE 启动的全部游戏进程；默认 false（游戏继续运行）'),
+          .describe('关闭前先停止该 IDE 启动的全部游戏进程；默认 false，游戏继续运行'),
         discard_unsaved: z
           .boolean()
           .optional()
-          .describe('true = 有未保存修改时不再拒绝，直接 TerminateProcess 结束 IDE（未保存内容会丢失）；默认 false'),
+          .describe('有未保存修改时仍强制结束 IDE 进程，未保存内容会丢失；默认 false'),
       },
     },
     async ({ instance, timeout_ms, stop_games, discard_unsaved }) =>
@@ -2172,16 +2220,14 @@ async function mcpMain() {
     {
       title: '获取 GM8 当前工程',
       description:
-        '读取某个 IDE 实例当前打开的工程文件路径。返回 path（没打开工程时为 null）与 format：' +
-        "'gm80' = GMSave 文本工程目录，可直接编辑文件夹里的 .gml/.txt，配合 sync_project 同步；" +
-        "'native' = .gmk/.gm6/.gmd 原生二进制，外部文件编辑与 sync_project 均不适用；其他 = 未知。" +
-        'folder = 工程目录（.gm80 即受监视的文件夹）。status 里也带同样信息。',
+        `返回 IDE 当前工程的 path 与 format：gm80 = 可直接编辑的文本工程，native = 原生二进制，外部编辑与同步均不适用。
+folder 为工程目录。status 也带同样信息。`,
       inputSchema: { instance: commonSchema.instance },
     },
     async ({ instance }) => {
       const wins = findIdeWindows();
       if (!wins.length) {
-        return toolResult({ ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm），IDE 未运行？' });
+        return toolResult({ ok: false, code: 1, reason: '没找到任何 GameMaker 8.0 主窗口（TMainForm）：IDE 未运行' });
       }
       const r = resolveInstance(wins, instance);
       if (r.error) {
@@ -2207,18 +2253,14 @@ async function mcpMain() {
     {
       title: '查询 GM8 D&D 动作',
       description:
-        '查 GameMaker 8.0 拖放动作（D&D Action）的定义与写法。数据来自 GM8 安装目录 lib\\*.lib，' +
-        '与 IDE 调色板同源，262 条模板。三种用法：① 传编号（如 "603"）查它是哪个动作、参数含义；' +
-        '② 传名称子串（如 "执行代码"、"注释"、英文标签 "action_create_object"）搜索动作；' +
-        '③ 不传参数列出全部动作索引。返回中文名、英文标签、参数表（类型/标题/默认值），' +
-        '以及可直接粘贴进对象 .gml 事件段的 YYD ACTION 模板块（照它写，不必猜 lib_id/action_id/字段格式）。' +
-        '执行代码动作是 kind 7（块后直接跟 GML）；注释动作是 605（arg0=注释文字，动作列表里显示为斜体）。',
+        `查 GM8 拖放动作（D&D Action），数据与 IDE 调色板同源。
+传编号查单个动作，传名称子串搜索，都不传列出全部索引。返回参数表与可粘贴进 .gml 事件段的 YYD ACTION 模板块。`,
       inputSchema: {
         query: z
           .string()
           .optional()
           .describe('动作编号（"603"）或名称/英文标签子串（"执行代码"/"注释"/"action_create_object"）'),
-        list: z.boolean().optional().describe('true = 列出全部动作索引（忽略 query）'),
+        list: z.boolean().optional().describe('true 列出全部动作索引，忽略 query'),
       },
     },
     async ({ query, list }) => {
@@ -2244,11 +2286,8 @@ async function mcpMain() {
     {
       title: '停止 GM8 游戏',
       description:
-        '关闭某个 IDE 实例启动的全部 GM8 游戏进程：先给游戏窗口投递 WM_CLOSE（等同点窗口关闭按钮，' +
-        '游戏走正常退出流程），宽限 grace_ms 毫秒仍没退出才 TerminateProcess 强杀。' +
-        '游戏归属用 ppid 归因，只关该 IDE 自己的游戏；也可用 pid 只关指定进程。' +
-        '目标 IDE 没有游戏在跑时是成功无操作，幂等，适合循环收尾时直接调用。' +
-        '多个 IDE 在跑时必须传 instance（给了 pid 则不需要）。',
+        `关闭 IDE 启动的游戏进程：先投 WM_CLOSE，宽限 grace_ms 后仍存活才强杀。
+按 ppid 归因，也可用 pid 只关指定进程。无游戏在跑时是成功无操作。`,
       inputSchema: {
         instance: commonSchema.instance,
         pid: z
@@ -2263,7 +2302,7 @@ async function mcpMain() {
           .min(0)
           .max(30000)
           .optional()
-          .describe('WM_CLOSE 后等待游戏自己退出的毫秒数，默认 3000；到点还活着才强杀'),
+          .describe('WM_CLOSE 后等待游戏自行退出的毫秒数，默认 3000；到点仍存活才强杀'),
       },
     },
     async ({ instance, pid, grace_ms }) =>
@@ -2275,14 +2314,9 @@ async function mcpMain() {
     {
       title: '运行 GM8 游戏',
       description:
-        '触发某个 GameMaker 8.0 IDE 实例的"正常运行"（等同按 F5）。流程：先用 GMSave 把磁盘上' +
-        '的外部改动同步进 IDE 内存（未部署 GMSave 则降级为警告继续），再给 IDE 主窗口投递 ' +
-        'WM_COMMAND 触发编译运行（与用户点菜单同一条路径）。触发前会授予静默租约，' +
-        '编译运行阶段 GMSave 原本要弹的提示被抑制成记录而非模态窗。成功返回新游戏进程 PID，' +
-        '编译耗时参考 timeout_ms 说明。多个 IDE 在跑时必须传 instance。' +
-        '退出码：5 = IDE 有未应用的修改/冲突需人工处理（未运行）；6 = 同步顺延/超时（未运行）；' +
-        '3 = 已触发但超时，大概率 IDE 弹了编译错误对话框等人工确认（该框由游戏进程弹出，' +
-        '不在静默租约覆盖范围）；8 = prefile 落盘失败（未运行）。',
+        `触发"正常运行"（等同 F5）：先把磁盘改动同步进 IDE 内存，再投 WM_COMMAND 编译运行，MCP 通道不弹模态窗。
+成功返回游戏 PID。退出码：5 需人工处理未应用修改，6 同步顺延或超时，3 已触发但超时（多半是编译错误框），8 prefile 落盘失败。
+prefile 省略时自动写 Debug/MCP/autoslot.txt 应答选档弹窗；传 false 关闭该行为。`,
       inputSchema: runSchema,
     },
     async ({ instance, timeout_ms, prefile }) =>
@@ -2294,8 +2328,7 @@ async function mcpMain() {
     {
       title: '调试运行 GM8 游戏',
       description:
-        '触发某个 GameMaker 8.0 IDE 实例的"调试运行"（等同按 F6），带调试器启动游戏。' +
-        '其余语义与 run_game 相同（含前置工程同步、静默租约、prefile 参数与退出码 5/6）。',
+        `触发"调试运行"（等同 F6），带调试器启动。其余与 run_game 相同：前置同步、静默模式、prefile、退出码 5/6。`,
       inputSchema: runSchema,
     },
     async ({ instance, timeout_ms, prefile }) =>
@@ -2307,15 +2340,8 @@ async function mcpMain() {
     {
       title: '保存 GM8 工程',
       description:
-        '触发某个 GameMaker 8.0 IDE 实例的"保存工程"（等同 Ctrl+S）：给 IDE 主窗口投递 ' +
-        'WM_COMMAND 到"文件 > 保存"菜单项（免前台，IDE 在后台也能保存）。按已知命令 ID ' +
-        '定位保存项，回退结构签名。保存前会先自动 sync_project 把磁盘外部改动合并进 IDE 内存' +
-        '（从源头避免保存钩子的磁盘差异三选框），并授予静默租约；完成判定 = 标题未保存标记消失，' +
-        '标题本来干净时触发后短等确认窗口存活即返回。' +
-        '保存流程中被抑制的模态提示（需要人工决策的状态）返回退出码 5 与 suppressed 字段' +
-        '（如 save-disk-differs / save-failed），不干等超时。' +
-        '退出码：2 = 没定位到保存菜单项；3 = 已触发但超时/PostMessage 失败；' +
-        '5 = IDE 已有模态对话框，或保存流程中抑制了提示（按静默模式拒绝）。',
+        `触发"保存工程"（等同 Ctrl+S），IDE 在后台也能保存。保存前自动 sync_project 合并磁盘改动。
+完成判定是标题的未保存标记消失。退出码：2 没定位到保存项，3 超时或投递失败，5 IDE 有模态框或流程中抑制了提示（带 suppressed）。`,
       inputSchema: commonSchema,
     },
     async ({ instance, timeout_ms }) => toolResult(await saveProject(instance, timeout_ms ?? 60000)),
@@ -2326,14 +2352,9 @@ async function mcpMain() {
     {
       title: '读取 GM8 弹窗文本',
       description:
-        '读取指定 IDE 实例（及其启动的游戏进程）下的全部可见弹窗并抓取结构：' +
-        '默认覆盖 TErrorForm（IDE 编译错误/游戏运行时代码错误框，正文在 TMemo 里可全文抓取）、' +
-        'TMessageForm（Delphi 消息框：资源错误等，正文画在窗体 Canvas 上无文本控件，' +
-        '只能拿标题+按钮，正文配截图工具）与 #32770（Windows 标准对话框，保存冲突三选框等）。' +
-        '返回每个弹窗的全部子控件（类名/文本/矩形/可见性）。本工具只读，不点任何按钮。' +
-        'MCP 通道走静默租约不弹窗，被抑制的提示由结果里的 uiKind 回报（save_project 表现为 ' +
-        'code 5 + suppressed 字段）；本工具用于排查游戏进程自己弹出的框（如编译错误）' +
-        '或人工介入后确认现场。没有弹窗时正常返回 count:0。',
+        `读取 IDE 及其游戏进程下的可见弹窗，返回每个弹窗的子控件：类名、文本、矩形、可见性。
+覆盖 TErrorForm（编译与运行错误框，正文可全文抓取）、TMessageForm（Delphi 消息框，正文只有截图能看）、#32770（标准对话框）。
+只读，不点任何按钮；没有弹窗时返回 count:0。`,
       inputSchema: {
         instance: commonSchema.instance,
         class_name: z
@@ -2351,13 +2372,8 @@ async function mcpMain() {
     {
       title: 'gmspr 解包为精灵文件夹',
       description:
-        '把 GM8 精灵文件（.gmspr，sprite_add_sprite / pic_load 加载的运行时精灵格式）解包为 ' +
-        '.gm80 文本工程同构的精灵文件夹：<名>/0.png、1.png… + sprite.txt（GMSave 工程格式，' +
-        '帧从 0 起十进制编号不补零）。解包结果可直接拷进工程 sprites/ 目录作为精灵素材' +
-        '（新精灵还需按工程约定登记 index.yyd/tree.yyd，再 sync_project 同步进 IDE）。' +
-        '像素忠实导出（RGBA），不做空白裁剪/颜色膨胀（那是图集打包的运行时加工，不属于格式转换）。' +
-        '返回尺寸/帧数/原点/碰撞形状/包围盒摘要。纯文件操作，不需要 IDE 在跑。' +
-        '配对工具 gmspr_pack 可把文件夹打包回 gmspr。',
+        `把 .gmspr 解包为 .gm80 精灵文件夹（0.png、1.png… 加 sprite.txt），可直接拷进工程 sprites/ 作为素材。
+返回尺寸、帧数、原点、碰撞形状。不需要 IDE 在跑。`,
       inputSchema: {
         file: z.string().min(1).describe('gmspr 文件路径'),
         out_dir: z
@@ -2367,7 +2383,7 @@ async function mcpMain() {
         overwrite: z
           .boolean()
           .optional()
-          .describe('目标文件夹已存在且非空时覆盖写入；默认 false（报错拒绝）'),
+          .describe('目标文件夹已存在且非空时覆盖写入；默认 false，报错拒绝'),
       },
     },
     async ({ file, out_dir, overwrite }) => {
@@ -2391,14 +2407,10 @@ async function mcpMain() {
     {
       title: '精灵文件夹打包为 gmspr',
       description:
-        '把 .gm80 工程格式的精灵文件夹（sprite.txt + 0.png、1.png…）打包为 GM8 精灵文件' +
-        '（.gmspr），供 sprite_add_sprite / pic_load 在运行时加载（如 GMAPI\\Sprites 这类' +
-        '外部内容包）。帧按 N.png 的数字序取（不补零编号，字典序会排错 10 与 2）；' +
-        '校验 frames 键与帧文件数一致、全帧同尺寸（GM8 精灵语义），sprite.txt 缺失或字段' +
-        '非法时报错而不猜测。帧编号不连续时按现存帧从 0 重排并在结果里警告。' +
-        '纯文件操作，不需要 IDE 在跑。配对工具 gmspr_unpack 可解包回文件夹。',
+        `把精灵文件夹（sprite.txt 加 N.png）打包为 .gmspr，供运行时 sprite_add_sprite / pic_load 加载。
+帧按数字序取；frames 键与帧文件数、全帧尺寸不符时报错，编号不连续时从 0 重排并警告。`,
       inputSchema: {
-        dir: z.string().min(1).describe('精灵文件夹（含 sprite.txt 与 N.png）'),
+        dir: z.string().min(1).describe('精灵文件夹，含 sprite.txt 与 N.png'),
         out_file: z
           .string()
           .optional()
@@ -2406,7 +2418,7 @@ async function mcpMain() {
         overwrite: z
           .boolean()
           .optional()
-          .describe('目标文件已存在时覆盖；默认 false（报错拒绝）'),
+          .describe('目标文件已存在时覆盖；默认 false，报错拒绝'),
       },
     },
     async ({ dir, out_file, overwrite }) => {
