@@ -136,7 +136,27 @@ const GM_SYNC_BLOCK = koffi.struct('GM_SYNC_BLOCK', {
 const GM_SYNC_MAGIC = 0x47534d31; // 'GMS1'
 const GM_SYNC_BLOCK_SIZE = 28;
 const GM_SYNC_CAP_QUIET = 0x1; // caps bit0 = 支持 SetQuiet 租约
+const GM_SYNC_CAP_LOAD_REPORT = 0x2; // caps bit1 = 存在 LoadReport 映射
 const FILE_MAP_READ = 0x4;
+
+// GMSave 载入报告块（16408 字节 = 24 字节头 + 16 KiB UTF-8 正文）。
+// 布局见 GMSave project_watcher.cpp 的 GmLoadReportBlock：正文一行一条
+// "warn=<文本>" / "error=<文本>"，seq 最后写（提交标记，撕裂读靠重读规避）。
+// 每次 .gm80 载入结束都会写一份（成功也写，否则警告没处报）；打开原生
+// 工程时清零。
+const GM_LOAD_REPORT = koffi.struct('GM_LOAD_REPORT', {
+  magic: 'uint32',
+  seq: 'uint32',
+  flags: 'uint32',
+  warnCount: 'uint32',
+  errorCount: 'uint32',
+  textLen: 'uint32',
+  text: koffi.array('char', 16384),
+});
+const GM_LOAD_REPORT_MAGIC = 0x474d4c31; // 'GML1'
+const GM_LOAD_REPORT_SIZE = 16408;
+const GM_LOAD_REPORT_FAILED = 0x1; // bit0：这次载入失败了
+const GM_LOAD_REPORT_BLOCKED = 0x2; // bit1：预检拒绝，没有发起载入
 // 同一字符串系统级注册出同一消息 id；GMSave 侧在创建隐藏窗口时注册同名消息。
 const MSG_FORCE_SYNC = RegisterWindowMessageW('GMSave.ForceSync');
 const MSG_SET_QUIET = RegisterWindowMessageW('GMSave.SetQuiet');
@@ -456,17 +476,34 @@ const SYNC_DETAIL = {
   '4:3': 'IDE 内存管理器卡死（内部堆锁未释放），重载会永久未响应，已拒绝；重启 IDE 才能恢复',
   '6:1': '合并基线缺失：GMSave 已就地重建基线并跳过本轮，本次外部改动未应用——' +
     '把改动重做一笔后再同步即可正常合并',
+  '6:2': '合并已应用，但重载时工程载入失败：IDE 内存处于半初始化状态，' +
+    '磁盘改动未生效。读 loadReport.errors 定位问题、改好磁盘后重试同步',
+  '6:3': '合并已应用，但重载被预检拒绝：磁盘上的工程仍处于无法载入的状态，' +
+    'IDE 没有被改动。读 loadReport.errors 定位问题、改好磁盘后重试同步',
 };
 
-/** 该 IDE 进程的 GMSave.Watcher 隐藏窗口（无则未部署/未载入 GMSave） */
+/**
+ * 该 IDE 进程的 GMSave.Watcher 隐藏窗口（无则未部署/未载入 GMSave）。
+ *
+ * GMSave 把窗口建成 HWND_MESSAGE 的子窗口（CreateWindowExW(..., HWND_MESSAGE,
+ * ...)），这类窗口不在桌面顶层链上，FindWindowExW(null, ...) 看不到它们。
+ * 实测：先启动的 IDE 的窗口有时能通过顶层枚举碰到，后启动的必然漏掉，于是
+ * status 会报 no-watcher、sync 直接判"未部署"。两条链都要枚举。
+ */
 export function findWatcherWindows() {
   const out = [];
-  for (
-    let hwnd = FindWindowExW(null, null, 'GMSave.Watcher', null);
-    hwnd;
-    hwnd = FindWindowExW(null, hwnd, 'GMSave.Watcher', null)
-  ) {
-    out.push({ hwnd, pid: windowPid(hwnd) });
+  const seen = new Set();
+  // HWND_MESSAGE == (HWND)-3：消息专用窗口的父窗口。
+  for (const parent of [null, -3]) {
+    for (
+      let hwnd = FindWindowExW(parent, null, 'GMSave.Watcher', null);
+      hwnd;
+      hwnd = FindWindowExW(parent, hwnd, 'GMSave.Watcher', null)
+    ) {
+      if (seen.has(hwnd)) continue;
+      seen.add(hwnd);
+      out.push({ hwnd, pid: windowPid(hwnd) });
+    }
   }
   return out;
 }
@@ -532,6 +569,82 @@ export function readQuietState(pid) {
   }
 }
 
+/** 打开该 IDE 的载入报告映射并映射视图；通道不存在返回 null（句柄已清） */
+function openLoadReportView(pid) {
+  const hmap = OpenFileMappingW(
+    FILE_MAP_READ, 0, `Local\\GMSave.LoadReport.${pid}`);
+  if (!hmap) return null;
+  const view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, GM_LOAD_REPORT_SIZE);
+  if (view) return { hmap, view };
+  CloseHandle(hmap);
+  return null;
+}
+
+/**
+ * 读该 IDE 最近一次 .gm80 载入的报告。
+ * 返回 { ok, failed, blocked, warnings, errors } 或 null（通道不存在：
+ * GMSave 过旧 / 没载入过 .gm80 工程 / 已打开原生工程被清零）。
+ *
+ * seq 是提交标记：GMSave 先写正文再写 seq，因此连读两次 seq 一致才认为
+ * 读到的是完整一帧，否则重读。
+ */
+export function readLoadReport(pid) {
+  const s = openLoadReportView(pid);
+  if (!s) return null;
+  try {
+    let blk = null;
+    for (let i = 0; i < 3; i++) {
+      const a = koffi.decode(s.view, GM_LOAD_REPORT);
+      if (a.magic !== GM_LOAD_REPORT_MAGIC) return null;
+      const b = koffi.decode(s.view, GM_LOAD_REPORT);
+      if (a.seq === b.seq) {
+        blk = a;
+        break;
+      }
+      blk = b;
+    }
+    if (!blk) return null;
+    // koffi 把 char[] 解码成 JS 字符串（按 NUL 截断）。GMSave 写正文前会把
+    // 整个 text[] 清零，所以这里拿到的就是完整的 UTF-8 正文；再用 textLen
+    // 裁一次，防止正文里藏着 NUL 时读到尾部残留。
+    const len = Math.max(0, Math.min(blk.textLen, 16383));
+    const body = blk.text.slice(0, len);
+    const warnings = [];
+    const errors = [];
+    for (const line of body.split('\n')) {
+      if (line.startsWith('warn=')) warnings.push(line.slice(5));
+      else if (line.startsWith('error=')) errors.push(line.slice(6));
+    }
+    return {
+      ok: (blk.flags & GM_LOAD_REPORT_FAILED) === 0,
+      failed: (blk.flags & GM_LOAD_REPORT_FAILED) !== 0,
+      blocked: (blk.flags & GM_LOAD_REPORT_BLOCKED) !== 0,
+      warnings,
+      errors,
+    };
+  } finally {
+    closeSyncView(s);
+  }
+}
+
+/**
+ * 载入失败/被拦时的统一闸门：save/run 在拿到这样一份报告时必须拒绝。
+ * 半初始化的 IDE 内存写回磁盘会毁工程（保存末尾还有陈旧资源清理会删文件）。
+ * 返回 null 表示可以继续，否则返回要回给调用方的错误对象。
+ */
+export function loadReportGate(report, action) {
+  if (!report) return null;
+  if (!report.failed && !report.blocked) return null;
+  return {
+    ok: false,
+    code: 8,
+    reason: report.blocked
+      ? `工程当前无法载入（重载预检拒绝），${action}已拒绝：先按 loadReport.errors 修好磁盘，再调 sync_project`
+      : `上次工程载入失败，IDE 内存处于半初始化状态，${action}已拒绝：先按 loadReport.errors 修好磁盘，再调 sync_project 重新载入`,
+    loadReport: report,
+  };
+}
+
 /**
  * 让指定 IDE 进程里的 GMSave 立即执行一次外部改动合并/重载（跳过前台门）。
  * 投递前先授予静默租约，覆盖本轮合并流可能遇到的提示；再投递注册消息
@@ -593,7 +706,12 @@ export async function syncProject(pid, timeoutMs = 20000) {
       await sleep(120);
       const blk = decodeSyncBlock(s);
       if (blk.reqId === reqId) {
-        return {
+        // The sync just (re)loaded the project, so the load report describes
+        // exactly what happened in this round: warnings on success, errors +
+        // the failed flag when the load aborted. Reading it here is what makes
+        // the fix→sync loop driveable by an agent.
+        const report = readLoadReport(pid);
+        const out = {
           supported: true,
           applicable: true,
           req_id: reqId,
@@ -604,6 +722,12 @@ export async function syncProject(pid, timeoutMs = 20000) {
           project_path: proj.path,
           project_format: proj.format,
         };
+        if (report) {
+          out.loadReport = report;
+          out.warnings = report.warnings;
+          if (report.errors.length) out.errors = report.errors;
+        }
+        return out;
       }
     }
     return {
@@ -625,7 +749,10 @@ export function syncCapability(pid) {
   try {
     const blk = decodeSyncBlock(s);
     if (blk.magic !== GM_SYNC_MAGIC) return 'no-channel';
-    return blk.caps & GM_SYNC_CAP_QUIET ? 'ready+quiet' : 'ready';
+    const parts = [];
+    if (blk.caps & GM_SYNC_CAP_QUIET) parts.push('quiet');
+    if (blk.caps & GM_SYNC_CAP_LOAD_REPORT) parts.push('load-report');
+    return parts.length ? `ready+${parts.join('+')}` : 'ready';
   } finally {
     closeSyncView(s);
   }
@@ -1238,8 +1365,13 @@ function resolveProjectArg(input) {
 }
 
 /**
- * 启动一个新 IDE 进程打开工程（等同双击关联文件），等新主窗体出现并确认
- * 工程载入完成（GM80_ProjectPath 出现）。detached 启动：MCP 进程退出不影响 IDE。
+ * 打开工程。三种情形：
+ *   - 某个已运行的 IDE 里已经打开着同一个工程 → 直接返回它，不再开第二个进程
+ *     （同一工程开两份，两边互相覆盖磁盘，合并流会被另一个进程的保存搅乱）；
+ *   - 同一个工程没有开着 → 启动新 IDE 进程加载它（换成另一个工程也不限制）；
+ *   - 新进程起来了但工程没载入成功 → 读 GMSave 载入报告，返回真实错误，
+ *     而不是只说"超时没等到"。
+ * detached 启动：MCP 进程退出不影响 IDE。
  */
 export async function openProject({ path: projPath, timeoutMs = 30000 } = {}) {
   if (!projPath || typeof projPath !== 'string') {
@@ -1251,6 +1383,29 @@ export async function openProject({ path: projPath, timeoutMs = 30000 } = {}) {
   } catch (e) {
     return { ok: false, code: 7, reason: e.message };
   }
+  const want = path.resolve(arg.file).toLowerCase();
+
+  // 同一工程已经在某个 IDE 里开着 → 复用它，不再起第二个进程。
+  for (const w of findIdeWindows()) {
+    const p = getProjectPath(w.pid);
+    if (p.path && p.path.toLowerCase() === want) {
+      const report = readLoadReport(w.pid);
+      return {
+        ok: true,
+        code: 0,
+        reused: true,
+        headline: `工程已在运行的 IDE (pid ${w.pid}) 里打开，未启动新进程`,
+        pid: w.pid,
+        title: windowTitle(w.hwnd),
+        project: projectInfo(w.pid),
+        requested: arg.file,
+        match: true,
+        loadReport: report ?? undefined,
+        warnings: report?.warnings?.length ? report.warnings : undefined,
+      };
+    }
+  }
+
   const exe = findGameMakerExe();
   if (!exe) {
     return { ok: false, code: 1, reason: '找不到 Game_Maker.exe：注册表 Directory 与 Program Files 兜底都未命中' };
@@ -1280,14 +1435,48 @@ export async function openProject({ path: projPath, timeoutMs = 30000 } = {}) {
   if (!fresh) {
     return { ok: false, code: 6, reason: `${timeoutMs}ms 内没等到新的 IDE 主窗口，常见原因是启动慢或被安全软件拦截`, exe, requested: arg.file };
   }
-  const want = path.resolve(arg.file).toLowerCase();
   while (Date.now() < deadline) {
     await sleep(300);
     if (!IsWindow(fresh.hwnd)) {
       return { ok: false, code: 6, reason: '新 IDE 主窗口在载入工程期间消失，进程可能已崩溃', pid: fresh.pid, requested: arg.file };
     }
+    // 报告才是权威，路径不是。载入失败时 GM80_ProjectPath 会有一段时间有值
+    // （GM 的失败分支要等它自己弹完框才清），先判路径就会把"打开失败"报成
+    // "载入完成"。
+    const report = readLoadReport(fresh.pid);
+    if (report && (report.failed || report.blocked)) {
+      return {
+        ok: false,
+        code: 9,
+        pid: fresh.pid,
+        reason: report.blocked
+          ? '工程载入被预检拒绝（磁盘状态无法载入），IDE 里没有打开该工程'
+          : '工程载入失败，IDE 内存处于半初始化状态；按 loadReport.errors 修好磁盘后重新打开',
+        requested: arg.file,
+        loadReport: report,
+      };
+    }
+    // 路径出现说明 GM 已经写了 GM80_ProjectPath。但这条路径可能在任何时刻
+    // 出现（包括载入失败前），所以只认"与请求的工程一致"的那条——不一致就
+    // 继续等，别把一个还没落定的状态当成功。
     const p = getProjectPath(fresh.pid);
-    if (p.path) {
+    if (p.path && p.path.toLowerCase() === want) {
+      // .gm80 的报告可能比路径晚几拍落地（Release 实测如此），等一小段让
+      // 报告有机会覆盖它；期间只要报告给出失败就按失败返回。
+      await sleep(600);
+      const late = readLoadReport(fresh.pid);
+      if (late && (late.failed || late.blocked)) {
+        return {
+          ok: false,
+          code: 9,
+          pid: fresh.pid,
+          reason: late.blocked
+            ? '工程载入被预检拒绝（磁盘状态无法载入），IDE 里没有打开该工程'
+            : '工程载入失败，IDE 内存处于半初始化状态；按 loadReport.errors 修好磁盘后重新打开',
+          requested: arg.file,
+          loadReport: late,
+        };
+      }
       return {
         ok: true,
         code: 0,
@@ -1296,17 +1485,23 @@ export async function openProject({ path: projPath, timeoutMs = 30000 } = {}) {
         title: windowTitle(fresh.hwnd),
         project: projectInfo(fresh.pid),
         requested: arg.file,
-        match: p.path.toLowerCase() === want,
+        match: true,
         exe,
+        loadReport: late ?? report ?? undefined,
+        warnings: (late ?? report)?.warnings?.length
+          ? (late ?? report).warnings
+          : undefined,
       };
     }
   }
+  const tail = readLoadReport(fresh.pid);
   return {
     ok: false,
     code: 6,
     pid: fresh.pid,
     reason: `IDE 已启动但工程未在 ${timeoutMs}ms 内载入完成（大工程可加大 timeout_ms；也可能 IDE 弹了对话框等人工确认）`,
     requested: arg.file,
+    loadReport: tail ?? undefined,
   };
 }
 
@@ -1487,6 +1682,15 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
   }
   const ide = r.target;
 
+  // 半初始化的 IDE 内存既不能编译运行，也不能写回磁盘。sync 自己会重载并
+  // 刷新报告，但"上次载入就失败了"这个状态必须在投递 sync 之前先看一眼：
+  // 那种状态下运行只会编出一个残缺工程。
+  {
+    const pre = readLoadReport(ide.pid);
+    const gate = loadReportGate(pre, '运行游戏');
+    if (gate) return { ...gate, instance: briefInstance(ide, wins.indexOf(ide)) };
+  }
+
   // 前置同步：GM8 编译的是 IDE 内存里的工程。外部刚改过磁盘文件的话，
   // 必须先经 GMSave 重载进内存，否则跑的是旧代码且不报任何错。
   // 通道不可用（没部署 GMSave/旧版本）时降级为警告继续跑——保持无 GMSave
@@ -1620,6 +1824,9 @@ export async function runGame(kind, timeoutMs = 30000, instance, prefile) {
         prefile_auto: prefileAuto ? true : undefined,
         sync: sync ? { status: sync.status, status_name: sync.status_name } : null,
         warnings: warn.length ? warn : undefined,
+        // 载入警告（缺字体/缺扩展包/坏引用）在运行成功时也要报出来：它们是
+        // 工程数据问题，不是运行失败。
+        loadReport: sync?.loadReport ?? undefined,
         instance: briefInstance(ide, wins.indexOf(ide)),
       };
     }
@@ -1710,6 +1917,14 @@ export async function saveProject(instance, timeoutMs = 60000) {
   }
   const ide = r.target;
   const idx = wins.indexOf(ide);
+
+  // 载入失败的 IDE 内存是半初始化的：保存会把它写回磁盘，保存末尾的陈旧
+  // 资源清理还会删真实文件。这个闸门比"同步失败"更硬——不允许绕过。
+  {
+    const pre = readLoadReport(ide.pid);
+    const gate = loadReportGate(pre, '保存工程');
+    if (gate) return { ...gate, instance: briefInstance(ide, idx) };
+  }
 
   // 前置同步：磁盘外部改动先合并进 IDE 内存，保存钩子就不会撞上"磁盘与内存
   // 不一致"的三选框。状态 1/2 视为已同步；其它状态（4/6/超时/通道不可用）
@@ -2083,7 +2298,7 @@ async function mcpMain() {
       title: 'GM8 IDE 状态',
       description:
         `探测全部 GM8 IDE 实例，返回序号、pid、标题、运行菜单项状态，以及各实例启动的游戏进程。
-gmsave_sync：no-watcher / no-channel / ready / ready+quiet，后者表示支持静默模式。`,
+gmsave_sync：no-watcher / no-channel / ready / ready+quiet（支持静默模式）/ ready+quiet+load-report（同时支持读取载入警告与错误）。`,
     },
     async () => {
       const r = status();
